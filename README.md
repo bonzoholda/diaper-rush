@@ -74,7 +74,21 @@ tone is not tinted onto the sprite itself.)
 | "tema level" | `generateTheme`: 6 named palettes/moods (Sunset Nursery, Ocean Calm, …) applied to the ground tint, the playfield border frame, the toy/ball colors, and the HUD chip |
 | "power-up" | Rarity-weighted rolls — Slow-Mo 🐢 (common), Double Points ⭐ (common), Shield 🛡️ (rare), Wide Wipe 🧼 (epic) — spawned as tappable orbs with real effects (leak ×0.5, score ×2, absorb one explosion, instant clean +150) |
 
-### How to test
+### First-open hook (attract mode)
+
+The game must hook in the first 3 seconds — before the player reads anything.
+
+- **Attract mode.** The main game loop also runs in `MainMenu`: the baby crawls, the leak meter rises, and a ghost player throws a diaper just before Code Brown (leak >= 85%). The menu overlay is a transparent gradient (no blur), so the live scene is visible behind the title. The page opens mid-crisis: leak starts at 78%, so the first ghost save lands within ~2s.
+- **Menu crisis line.** The menu shows the live leak % next to the baby's name: `⚠️ {baby} udah {pct}% penuh — SELAMATKAN DIA!` (leak >= 75%), otherwise `🍼 {baby} lagi merangkak — siap-siap ganti popok!`
+- **Dominant START.** One huge pulsing button (`🍼 MAIN — 1 TAP AJA`, amber gradient + ring + glow); the info box is shrunk and the exit action is demoted to a small text link.
+
+Safety guards (attract mode must never disturb real play):
+
+- Explosion → Game Over is Playing-only; in the menu the leak is hard-capped (safety reset at 97%).
+- Ghost hits run through the same flight-arrival logic (leak reset, particles, camera shake) but never overwrite the real high score (high-score write is Playing-only) and never play sound (no user gesture yet in the menu).
+- Starting a game resets everything (`resetGameRef(false)`): leak 0, score 0, player model reset, mid-air ghost diapers removed.
+
+## How to test
 
 ```bash
 npm install
