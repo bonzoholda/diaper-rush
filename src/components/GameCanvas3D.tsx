@@ -69,6 +69,9 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [gameTime, setGameTime] = useState<number>(0);
   const [showCleanToast, setShowCleanToast] = useState<boolean>(false);
+  // Ghost-hand tutorial: ring + "TAP BAYINYA!" hint during the first seconds
+  // of a run; ends on the first real tap or after 5s.
+  const [showTutorial, setShowTutorial] = useState<boolean>(false);
   // Adaptive-AI HUD: subtle live readout (difficulty level + skill + session content).
   const [aiReadout, setAiReadout] = useState<{
     level: number;
@@ -217,6 +220,17 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
     groundTint.rotation.x = -Math.PI / 2;
     groundTint.position.y = 0.01;
     scene.add(groundTint);
+
+    // Tutorial target ring — a pulsing amber ring on the floor that follows
+    // the baby during the first seconds of a run ("tap here"). Hidden unless
+    // the tutorial is active; sits just outside the baby's two-tone spot.
+    const tutorialRingGeo = new THREE.RingGeometry(1.35, 1.65, 48);
+    const tutorialRingMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.8, side: THREE.DoubleSide, depthWrite: false });
+    const tutorialRing = new THREE.Mesh(tutorialRingGeo, tutorialRingMat);
+    tutorialRing.rotation.x = -Math.PI / 2;
+    tutorialRing.position.y = 0.04;
+    tutorialRing.visible = false;
+    scene.add(tutorialRing);
 
     // Decorative nursery items around carpet
     const toyMat = new THREE.MeshStandardMaterial({ color: 0x3b82f6, roughness: 0.4 });
@@ -687,6 +701,14 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
       attractThrowInFlight = true;
     };
 
+    // TUTORIAL (first seconds of a run): the ring + hint show where to tap;
+    // if the player hasn't tapped by ~1.5s, one ghost diaper demonstrates the
+    // loop (it scores like a normal hit — the standard hyper-casual demo).
+    // Ends on the first real tap, or after 5s.
+    let tutorialElapsed = 0;
+    let tutorialDemoFired = false;
+    let tutorialDone = false;
+
     // RESET GAME FUNCTION
     resetGameRef.current = (reviveOnly = false) => {
       babyData.isExploded = false;
@@ -742,6 +764,10 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
         comboRef.current = 0;
         setScore(0);
         setCombo(0);
+        // Fresh run = fresh tutorial (a revive keeps the run going, no tutorial).
+        tutorialElapsed = 0;
+        tutorialDemoFired = false;
+        tutorialDone = false;
       }
     };
 
@@ -751,6 +777,12 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
 
     const handlePointerDown = (event: MouseEvent | TouchEvent) => {
       if (gameStateRef.current !== GameState.Playing || babyData.isExploded) return;
+
+      // First real tap ends the tutorial (ring + hint disappear).
+      if (!tutorialDone) {
+        tutorialDone = true;
+        setShowTutorial(false);
+      }
 
       const rect = renderer.domElement.getBoundingClientRect();
       const clientX = 'touches' in event ? event.touches[0].clientX : event.clientX;
@@ -992,6 +1024,34 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
         if (babyData.leakMeter >= 97) babyData.leakMeter = 30;
       }
 
+      // TUTORIAL (first seconds of a run): the ring follows the baby while
+      // active; a demo diaper fires once at ~1.5s if the player hasn't tapped
+      // yet; the tutorial auto-hides after 5s.
+      if (gameStateRef.current === GameState.Playing && !babyData.isExploded) {
+        if (!tutorialDone) {
+          tutorialElapsed += deltaTime;
+          if (tutorialElapsed > 1.5 && !tutorialDemoFired) {
+            tutorialDemoFired = true;
+            ghostThrowAtBaby();
+          }
+          if (tutorialElapsed > 5) {
+            tutorialDone = true;
+            setShowTutorial(false);
+          }
+        }
+        if (!tutorialDone) {
+          tutorialRing.visible = true;
+          tutorialRing.position.set(babyData.mesh.position.x, 0.04, babyData.mesh.position.z);
+          const pulse = 1 + 0.18 * Math.sin(currentTime / 180);
+          tutorialRing.scale.set(pulse, pulse, 1);
+          tutorialRingMat.opacity = 0.55 + 0.35 * Math.sin(currentTime / 180);
+        } else {
+          tutorialRing.visible = false;
+        }
+      } else {
+        tutorialRing.visible = false;
+      }
+
       // C. Update Diaper Projectile Flights
       for (let i = diapersFlying.length - 1; i >= 0; i--) {
         const flight = diapersFlying[i];
@@ -1184,6 +1244,7 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
       resetGameRef.current(false);
     }
     setGameState(GameState.Playing);
+    setShowTutorial(true);
   };
 
   const handleRevive = () => {
@@ -1199,6 +1260,7 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
       resetGameRef.current(false);
     }
     setGameState(GameState.MainMenu);
+    setShowTutorial(false);
     onStateChange?.(GameState.MainMenu);
     setShowCleanToast(true);
     setTimeout(() => setShowCleanToast(false), 3000);
@@ -1287,6 +1349,13 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
                 </div>
               </div>
             </div>
+
+            {/* Tutorial hint — first seconds of a run: where to tap. */}
+            {showTutorial && (
+              <div className="absolute top-[4.75rem] left-1/2 -translate-x-1/2 z-20 pointer-events-none animate-pulse">
+                <span className="text-base font-black text-amber-300 drop-shadow-[0_2px_6px_rgba(0,0,0,0.8)] whitespace-nowrap">👆 TAP BAYINYA!</span>
+              </div>
+            )}
 
             {/* In-Game Stop / Clean Poop & Exit Button */}
             <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 pointer-events-auto">
