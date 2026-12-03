@@ -123,6 +123,18 @@ console.log('Case D — seeded generation:');
   check('every power-up kind appears', ['slow-mo', 'double-points', 'shield', 'wide-wipe'].every((k) => (counts[k] || 0) > 0));
 }
 
+// ---------- (f) Sessions visibly differ across restarts ----------
+console.log('Case F — sessions differ across restarts (seeds 1..50):');
+{
+  const seen = new Set<string>();
+  for (let s = 1; s <= 50; s++) {
+    const sess = generateSession(s);
+    seen.add(`${sess.baby.name}|${sess.theme.name}|${sess.baby.outfitColor}|${sess.baby.accessory}|${sess.baby.skinTone}`);
+  }
+  console.log(`        distinct sessions: ${seen.size}/50`);
+  check('at least 40 distinct sessions out of 50 seeds', seen.size >= 40, `${seen.size}/50`);
+}
+
 // ---------- Sanity: neutral model ----------
 console.log('Case E — neutral model sanity:');
 {

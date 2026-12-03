@@ -10,6 +10,7 @@ import {
   rollPowerUp,
   type DdaParams,
   type PowerUpDef,
+  type SessionContent,
 } from '../ai';
 import { Play, RotateCcw, Video, ShieldAlert, Sparkles, Smartphone, Maximize2, Minimize2, Settings, LogOut } from 'lucide-react';
 import babySpriteImg from '../assets/images/Human Baby Sprite Sheet.png';
@@ -203,10 +204,19 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
     // Playfield Bounds Visual Border (Transparent for clean visual experience)
     const borderGeo = new THREE.BoxGeometry(settings.boundingBoxWidth, 0.1, settings.boundingBoxLength);
     const borderEdges = new THREE.EdgesGeometry(borderGeo);
-    const borderLine = new THREE.LineSegments(borderEdges, new THREE.LineBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0 }));
+    const borderLine = new THREE.LineSegments(borderEdges, new THREE.LineBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.55 }));
     borderLine.position.y = 0.05;
-    borderLine.visible = false;
     scene.add(borderLine);
+
+    // Ground tint disc — the level theme's big visible surface. The floor
+    // itself is an invisible shadow-only plane, so the theme lives here
+    // (plus the border frame + toy/ball) instead of nowhere visible.
+    const groundTintGeo = new THREE.CircleGeometry(Math.max(settings.boundingBoxWidth, settings.boundingBoxLength) / 2 + 1.5, 48);
+    const groundTintMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.16, depthWrite: false });
+    const groundTint = new THREE.Mesh(groundTintGeo, groundTintMat);
+    groundTint.rotation.x = -Math.PI / 2;
+    groundTint.position.y = 0.01;
+    scene.add(groundTint);
 
     // Decorative nursery items around carpet
     const toyMat = new THREE.MeshStandardMaterial({ color: 0x3b82f6, roughness: 0.4 });
@@ -287,6 +297,51 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
     // Instantiate Baby Controller Data
     const baby1 = createBabyMesh();
     scene.add(baby1.group);
+
+    // Baby name tag (canvas sprite above the leak bar) — the variant's name,
+    // redrawn every time a new session is generated so the player can SEE
+    // the baby change. The leak bar sits at y 3.2, so the tag floats at 3.95.
+    const nameTagCanvas = document.createElement('canvas');
+    nameTagCanvas.width = 256;
+    nameTagCanvas.height = 64;
+    const nameTagTexture = new THREE.CanvasTexture(nameTagCanvas);
+    const nameTagSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({ map: nameTagTexture, transparent: true, depthTest: false }),
+    );
+    nameTagSprite.scale.set(2.0, 0.5, 1);
+    nameTagSprite.position.set(0, 3.95, 0);
+    nameTagSprite.renderOrder = 10;
+    baby1.group.add(nameTagSprite);
+
+    const drawNameTag = (name: string, pillColor: string) => {
+      const ctx = nameTagCanvas.getContext('2d');
+      if (!ctx) return;
+      ctx.clearRect(0, 0, 256, 64);
+      ctx.fillStyle = pillColor;
+      ctx.beginPath();
+      ctx.roundRect(28, 8, 200, 48, 24);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 30px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(name, 128, 34);
+      nameTagTexture.needsUpdate = true;
+    };
+
+    // Two-tone spot under the baby — outer ring in the outfit color, inner
+    // disc in the skin tone. Visible from the top-down camera in every frame,
+    // so the variant's colors are unmissable even when the accessory is 'none'.
+    const ringMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.5 });
+    const ring = new THREE.Mesh(new THREE.CircleGeometry(1.15, 40), ringMat);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.03;
+    baby1.group.add(ring);
+    const ringInnerMat = new THREE.MeshStandardMaterial({ color: 0xffe0bd, roughness: 0.5 });
+    const ringInner = new THREE.Mesh(new THREE.CircleGeometry(0.55, 32), ringInnerMat);
+    ringInner.rotation.x = -Math.PI / 2;
+    ringInner.position.y = 0.04;
+    baby1.group.add(ringInner);
 
     const babyData: BabyData = {
       mesh: baby1.group,
@@ -449,53 +504,87 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
     let sessionDuration = 0;
 
     // ---- Adaptive AI + Generative Content (src/ai) ----
-    // Fresh seeded session every mount: new baby variant + new theme.
-    const session = generateSession();
+    // A session (baby variant + theme) is generated fresh on mount AND on
+    // every full restart (Play Again / Start). The first version only
+    // generated it once per mount, so Play Again always showed the same baby
+    // and theme — the player could never see the variants change.
+    // NOTE: the baby sprite's material color is the leak-warning signal
+    // (fresh -> warning -> danger), so the skin tone is NOT tinted onto the
+    // sprite; it lives on the two-tone spot under the baby instead.
+    let currentSession = generateSession();
     const playerModel = new PlayerModel();
     const dda = new DdaController();
-    const powerUpRng = new SeededRng(session.seed ^ 0x9e3779b9);
-    setSessionInfo({ babyName: session.baby.name, themeName: session.theme.name });
+    let powerUpRng = new SeededRng(currentSession.seed ^ 0x9e3779b9);
+    let crawlStyleParams = { wanderMin: 1.5, wanderRange: 1.5, speedJitter: 1.0 };
+    let currentAccessoryMeshes: THREE.Mesh[] = [];
 
-    // Apply level theme to the nursery decor (accent + toy/ball colors).
-    toyMat.color.set(session.theme.accent);
-    ballMat.color.set(session.theme.ballColor);
-    borderLine.material.color.set(session.theme.accent);
+    const applySessionContent = (next: SessionContent) => {
+      currentSession = next;
+      // Remove the previous session's accessory meshes.
+      currentAccessoryMeshes.forEach((m) => {
+        baby1.group.remove(m);
+        m.geometry.dispose();
+        (m.material as THREE.Material).dispose();
+      });
+      currentAccessoryMeshes = [];
+      setSessionInfo({ babyName: next.baby.name, themeName: next.theme.name });
 
-    // Apply baby variant: size + accessory + crawl style.
-    baby1.group.scale.setScalar(session.baby.size);
-    const accessoryMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(session.baby.outfitColor),
-      roughness: 0.5,
-    });
-    if (session.baby.accessory === 'cap') {
-      const cap = new THREE.Mesh(new THREE.ConeGeometry(0.55, 0.6, 16), accessoryMat);
-      cap.position.set(0, 2.85, 0);
-      baby1.group.add(cap);
-    } else if (session.baby.accessory === 'beanie') {
-      const beanie = new THREE.Mesh(new THREE.SphereGeometry(0.55, 16, 12), accessoryMat);
-      beanie.scale.set(1, 0.6, 1);
-      beanie.position.set(0, 2.8, 0);
-      baby1.group.add(beanie);
-    } else if (session.baby.accessory === 'headband') {
-      const band = new THREE.Mesh(new THREE.TorusGeometry(0.55, 0.09, 8, 24), accessoryMat);
-      band.position.set(0, 2.5, 0);
-      baby1.group.add(band);
-    } else if (session.baby.accessory === 'bow') {
-      const bowL = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.25, 0.1), accessoryMat);
-      bowL.position.set(-0.3, 2.75, 0);
-      bowL.rotation.z = 0.6;
-      const bowR = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.25, 0.1), accessoryMat);
-      bowR.position.set(0.3, 2.75, 0);
-      bowR.rotation.z = -0.6;
-      baby1.group.add(bowL, bowR);
-    }
-    // Crawl style tunes wander cadence + speed jitter (zippy = fast/short hops).
-    const crawlStyleParams =
-      session.baby.crawlStyle === 'zippy'
-        ? { wanderMin: 1.0, wanderRange: 1.0, speedJitter: 1.15 }
-        : session.baby.crawlStyle === 'wanderer'
-          ? { wanderMin: 2.0, wanderRange: 1.5, speedJitter: 0.9 }
-          : { wanderMin: 1.5, wanderRange: 1.5, speedJitter: 1.0 };
+      // Theme: border frame + ground tint + toy/ball colors.
+      toyMat.color.set(next.theme.accent);
+      ballMat.color.set(next.theme.ballColor);
+      borderLine.material.color.set(next.theme.accent);
+      groundTintMat.color.set(next.theme.accent);
+
+      // Variant: size + name tag + outfit spot + accessory + crawl style.
+      baby1.group.scale.setScalar(next.baby.size);
+      drawNameTag(next.baby.name, next.baby.outfitColor);
+      ringMat.color.set(next.baby.outfitColor);
+      ringInnerMat.color.set(next.baby.skinTone);
+      // Accessories render on top of the billboard baby sprite (depthTest
+      // off): the sprite would otherwise swallow all but a sliver of them.
+      const accessoryMat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(next.baby.outfitColor),
+        roughness: 0.5,
+        depthTest: false,
+      });
+      const addAccessory = (mesh: THREE.Mesh) => {
+        mesh.renderOrder = 10;
+        baby1.group.add(mesh);
+        currentAccessoryMeshes.push(mesh);
+      };
+      if (next.baby.accessory === 'cap') {
+        const cap = new THREE.Mesh(new THREE.ConeGeometry(0.6, 0.7, 16), accessoryMat);
+        cap.position.set(0, 2.95, 0);
+        addAccessory(cap);
+      } else if (next.baby.accessory === 'beanie') {
+        const beanie = new THREE.Mesh(new THREE.SphereGeometry(0.6, 16, 12), accessoryMat);
+        beanie.scale.set(1, 0.6, 1);
+        beanie.position.set(0, 2.9, 0);
+        addAccessory(beanie);
+      } else if (next.baby.accessory === 'headband') {
+        const band = new THREE.Mesh(new THREE.TorusGeometry(0.6, 0.1, 8, 24), accessoryMat);
+        band.position.set(0, 2.6, 0);
+        addAccessory(band);
+      } else if (next.baby.accessory === 'bow') {
+        const bowL = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.28, 0.1), accessoryMat);
+        bowL.position.set(-0.32, 2.85, 0);
+        bowL.rotation.z = 0.6;
+        const bowR = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.28, 0.1), accessoryMat);
+        bowR.position.set(0.32, 2.85, 0);
+        bowR.rotation.z = -0.6;
+        addAccessory(bowL);
+        addAccessory(bowR);
+      }
+      // Crawl style tunes wander cadence + speed jitter (zippy = fast/short hops).
+      crawlStyleParams =
+        next.baby.crawlStyle === 'zippy'
+          ? { wanderMin: 1.0, wanderRange: 1.0, speedJitter: 1.15 }
+          : next.baby.crawlStyle === 'wanderer'
+            ? { wanderMin: 2.0, wanderRange: 1.5, speedJitter: 0.9 }
+            : { wanderMin: 1.5, wanderRange: 1.5, speedJitter: 1.0 };
+      powerUpRng = new SeededRng(next.seed ^ 0x9e3779b9);
+    };
+    applySessionContent(currentSession);
 
     // Mutable AI state (refs would re-render; plain locals live in this effect).
     let riskStartedAt: number | null = null; // sessionDuration when leak first hit 75%
@@ -595,6 +684,10 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
         playerModel.reset();
         dda.reset();
         powerUpTimer = 18;
+        // Full restart = fresh session: new baby variant + new theme, so the
+        // player sees the generative content change every game, not just on
+        // page reload. A revive keeps the same session (same game continues).
+        applySessionContent(generateSession());
       } else {
         playerModel.recordRevive();
       }
@@ -1127,6 +1220,11 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
                   <div className="text-[9px] font-mono text-slate-400 mt-0.5">
                     AI Lv {aiReadout.level} · {aiReadout.skillLabel} {Math.round(aiReadout.skill * 100)}%
                     {aiReadout.powerUp ? ` · ${aiReadout.powerUp}` : ''}
+                  </div>
+                )}
+                {sessionInfo && (
+                  <div className="text-[9px] font-mono text-slate-400 mt-0.5">
+                    🍼 {sessionInfo.babyName} · 🎨 {sessionInfo.themeName}
                   </div>
                 )}
               </div>

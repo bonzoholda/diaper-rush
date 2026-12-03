@@ -56,10 +56,22 @@ key, zero cost.** A fresh random seed every session produces a new baby
 variant, level theme, and power-up rolls; the same seed reproduces the same
 session (reproducible for testing).
 
+**A session is generated fresh on mount AND on every full restart
+("Play Again" / "Start")** — the first version only generated it once per
+mount, so Play Again always showed the same baby and theme. A revive keeps
+the same session (the same game continues).
+
+Visible signals, so the change is unmissable: the baby's name on a tag above
+its head, a two-tone spot under the baby (outfit color ring + skin-tone
+center), the accessory rendered on top of the billboard sprite, a colored
+ground tint + border frame for the theme, and a `🍼 name · 🎨 theme` chip in
+the HUD. (The sprite's material color is the leak-warning signal, so the skin
+tone is not tinted onto the sprite itself.)
+
 | PDF claim | Implementation |
 |---|---|
-| "varian bayi" | `generateBabyVariant`: name, skin tone, outfit color, accessory (bow/cap/headband/beanie), size, crawl style (steady/zippy/wanderer) — applied as sprite scale, a 3D accessory mesh, and wander cadence |
-| "tema level" | `generateTheme`: 6 named palettes/moods (Sunset Nursery, Ocean Calm, …) applied to the nursery decor colors |
+| "varian bayi" | `generateBabyVariant`: name, skin tone, outfit color, accessory (bow/cap/headband/beanie), size, crawl style (steady/zippy/wanderer) — applied as a name tag above the baby, a two-tone outfit/skin spot under the baby, sprite scale, a 3D accessory mesh rendered on top of the sprite, and wander cadence |
+| "tema level" | `generateTheme`: 6 named palettes/moods (Sunset Nursery, Ocean Calm, …) applied to the ground tint, the playfield border frame, the toy/ball colors, and the HUD chip |
 | "power-up" | Rarity-weighted rolls — Slow-Mo 🐢 (common), Double Points ⭐ (common), Shield 🛡️ (rare), Wide Wipe 🧼 (epic) — spawned as tappable orbs with real effects (leak ×0.5, score ×2, absorb one explosion, instant clean +150) |
 
 ### How to test
@@ -69,9 +81,9 @@ npm install
 npm run test:ai   # DDA math + generator: 32 checks, no framework needed
 npm run build     # must pass cleanly (Netlify builds with this)
 npm run dev       # play: watch the AI Lv line rise as you hit streaks,
-                  # and ease back down after explosions
+                  # and ease back down after explosions; hit Play Again and
+                  # the baby name, spot colors, accessory, and theme change
 ```
 
-Branch: `feat/adaptive-ai` — **do NOT merge to `main` while the live site is
-in front of judges**; merging deploys to diaperrushgame.netlify.app via
-`netlify.toml` auto-build.
+Branch: `fix/session-variants-visible` — merging to `main` deploys to
+diaperrushgame.netlify.app via `netlify.toml` auto-build.
