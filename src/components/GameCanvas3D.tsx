@@ -586,6 +586,13 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
     };
     applySessionContent(currentSession);
 
+    // Attract mode opens mid-crisis: the menu shows the baby at 78% with the
+    // meter climbing, and a ghost diaper saves it within ~2s — the hook fires
+    // before the player has read a single word.
+    babyData.leakMeter = 78;
+    updateLeakBarUI(babyData);
+    setLeakMeterVal(78);
+
     // Mutable AI state (refs would re-render; plain locals live in this effect).
     let riskStartedAt: number | null = null; // sessionDuration when leak first hit 75%
     let slowMoUntil = -1;
@@ -655,6 +662,29 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
       setLastAccuracy({ text: `${def.emoji} ${def.label}! ${def.blurb}`, color: def.color });
       setTimeout(() => setLastAccuracy(null), 1600);
       if (settingsRef.current.enableSound) soundEffects.playHit(false);
+    };
+
+    // ATTRACT MODE ghost throw: the same diaper flight as a player tap, aimed
+    // at the baby (no sound — the menu has had no user gesture yet). The
+    // shared flight-arrival logic resets the leak, so the demo loop is: meter
+    // fills -> diaper arcs in -> baby saved -> meter fills again.
+    let attractThrowInFlight = false;
+    const ghostThrowAtBaby = () => {
+      const diaperMat = new THREE.SpriteMaterial({ map: popokTex, transparent: true });
+      const diaperMesh = new THREE.Sprite(diaperMat);
+      diaperMesh.scale.set(1.5, 1.5, 1);
+      scene.add(diaperMesh);
+      const targetPt = babyData.mesh.position.clone();
+      targetPt.x += (Math.random() - 0.5) * 1.0;
+      targetPt.z += (Math.random() - 0.5) * 1.0;
+      diapersFlying.push({
+        mesh: diaperMesh,
+        startPos: new THREE.Vector3(0, 0.5, 6),
+        targetPos: targetPt,
+        targetBaby: babyData,
+        progress: 0,
+      });
+      attractThrowInFlight = true;
     };
 
     // RESET GAME FUNCTION
@@ -796,7 +826,15 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
         camera.position.copy(baseCameraPos);
       }
 
-      if (gameStateRef.current === GameState.Playing && !babyData.isExploded) {
+      // Playing branch also runs in MainMenu as ATTRACT MODE: the game plays
+      // itself behind the menu (baby crawls, leak rises, ghost player throws
+      // diapers just before Code Brown). Playing-only side effects (explosion
+      // -> Game Over, high-score writes, sounds) are guarded separately below.
+      if (
+        (gameStateRef.current === GameState.Playing ||
+          gameStateRef.current === GameState.MainMenu) &&
+        !babyData.isExploded
+      ) {
         sessionDuration += deltaTime;
         setGameTime(sessionDuration);
 
@@ -850,7 +888,8 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
         }
 
         // Trigger Code Brown Explosion if >= 100% (Shield absorbs it once).
-        if (babyData.leakMeter >= 100) {
+        // Playing only: the attract mode must never end the game in the menu.
+        if (gameStateRef.current === GameState.Playing && babyData.leakMeter >= 100) {
           if (shieldArmed) {
             shieldArmed = false;
             babyData.leakMeter = 50;
@@ -944,6 +983,15 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
         }
       }
 
+      // ATTRACT MODE (MainMenu): the ghost player saves the baby just before
+      // Code Brown, then the meter fills again — the loop never ends, and the
+      // leak can never explode here (safety reset + Playing-only guard above).
+      if (gameStateRef.current === GameState.MainMenu && !babyData.isExploded) {
+        if (babyData.leakMeter < 10) attractThrowInFlight = false;
+        if (babyData.leakMeter >= 85 && !attractThrowInFlight) ghostThrowAtBaby();
+        if (babyData.leakMeter >= 97) babyData.leakMeter = 30;
+      }
+
       // C. Update Diaper Projectile Flights
       for (let i = diapersFlying.length - 1; i >= 0; i--) {
         const flight = diapersFlying[i];
@@ -997,7 +1045,8 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
             scoreRef.current = newScore;
             setScore(newScore);
 
-            if (newScore > highScore) {
+            // Ghost throws in attract mode must never overwrite the real high score.
+            if (gameStateRef.current === GameState.Playing && newScore > highScore) {
               setHighScore(newScore);
               localStorage.setItem('DiaperRush_HighScore', newScore.toString());
             }
@@ -1011,10 +1060,11 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
             });
             setTimeout(() => setLastAccuracy(null), 1000);
 
-            // Spawn blue diaper hit FX & Sound
+            // Spawn blue diaper hit FX & Sound (sound: Playing only — the menu
+            // has had no user gesture yet, so the browser would mute it anyway).
             spawnParticleExplosion(babyData.mesh.position, false);
 
-            if (settingsRef.current.enableSound) {
+            if (gameStateRef.current === GameState.Playing && settingsRef.current.enableSound) {
               soundEffects.playHit(isBullseye);
             }
           } else {
@@ -1274,13 +1324,20 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
 
         {/* MODAL: Main Menu */}
         {gameState === GameState.MainMenu && (
-          <div className="absolute inset-0 z-30 bg-slate-950/85 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center">
-            <img src={gameTitleImg} alt="Diaper Rush: Code Brown!" className="w-64 h-auto object-contain mb-4 drop-shadow-2xl" />
-            <p className="text-xs text-slate-300 max-w-[240px] mb-6">
+          <div className="absolute inset-0 z-30 bg-gradient-to-b from-slate-950/20 via-slate-950/45 to-slate-950/85 flex flex-col items-center justify-center p-6 text-center">
+            <img src={gameTitleImg} alt="Diaper Rush: Code Brown!" className="w-64 h-auto object-contain mb-3 drop-shadow-2xl" />
+            <p className="text-xs text-slate-200 max-w-[240px] mb-2">
               One-Tap hyper-casual 3D game. Throw diapers before leak meter hits 100%!
             </p>
+            {sessionInfo && (
+              <p className="text-sm font-black text-rose-300 animate-pulse mb-4 drop-shadow">
+                {leakMeterVal >= 75
+                  ? `⚠️ ${sessionInfo.babyName} udah ${Math.round(leakMeterVal)}% penuh — SELAMATKAN DIA!`
+                  : `🍼 ${sessionInfo.babyName} lagi merangkak — siap-siap ganti popok!`}
+              </p>
+            )}
 
-            <div className="w-full bg-slate-900 border border-slate-800 rounded-xl p-3 mb-6 text-xs text-slate-300 space-y-1">
+            <div className="w-full bg-slate-900/80 border border-slate-800 rounded-xl p-2.5 mb-4 text-[11px] text-slate-300 space-y-1 opacity-90">
               <div className="flex justify-between">
                 <span>High Score:</span>
                 <span className="font-bold text-amber-400">{highScore}</span>
@@ -1309,18 +1366,17 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
 
             <button
               onClick={handleStartGame}
-              className="w-full py-3.5 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-black rounded-xl text-sm shadow-lg shadow-amber-500/25 flex items-center justify-center gap-2 transition active:scale-95 cursor-pointer"
+              className="w-full py-5 bg-gradient-to-r from-amber-400 to-amber-600 hover:from-amber-300 hover:to-amber-500 text-slate-950 font-black rounded-2xl text-lg shadow-xl shadow-amber-500/40 ring-4 ring-amber-400/30 animate-pulse flex items-center justify-center gap-2 transition active:scale-95 cursor-pointer"
             >
-              <Play className="w-5 h-5 fill-slate-950" />
-              START PLAYING
+              <Play className="w-6 h-6 fill-slate-950" />
+              🍼 MAIN — 1 TAP AJA
             </button>
 
             <button
               onClick={handleCleanPoopExit}
-              className="w-full mt-2.5 py-3 bg-amber-950/80 hover:bg-amber-900 text-amber-200 border border-amber-500/40 font-bold rounded-xl text-xs flex items-center justify-center gap-2 transition active:scale-95 cursor-pointer shadow"
+              className="mt-3 py-1 text-[11px] text-amber-200/60 hover:text-amber-200 underline underline-offset-2 cursor-pointer"
             >
-              <Sparkles className="w-4 h-4 text-amber-400" />
-              <span>Clean the poop & exit from toilet</span>
+              Clean the poop &amp; exit from toilet
             </button>
           </div>
         )}
