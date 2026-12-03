@@ -88,6 +88,12 @@ Safety guards (attract mode must never disturb real play):
 - Ghost hits run through the same flight-arrival logic (leak reset, particles, camera shake) but never overwrite the real high score (high-score write is Playing-only) and never play sound (no user gesture yet in the menu).
 - Starting a game resets everything (`resetGameRef(false)`): leak 0, score 0, player model reset, mid-air ghost diapers removed.
 
+## Ghost-hand tutorial (first seconds of a run)
+
+- A pulsing amber ring on the floor follows the baby + a `👆 TAP BAYINYA!` hint at the top — the player learns the loop by seeing it, not by reading instructions.
+- If the player hasn't tapped by ~1.5s, one ghost diaper demonstrates the loop (a normal scoring hit — the standard hyper-casual demo, worth a free ~+300).
+- The tutorial ends on the first real tap or after 5s. A fresh run always shows it again; a revive never restarts it.
+
 ## How to test
 
 ```bash
