@@ -2,6 +2,15 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { GameSettings, GameState } from '../types';
 import { soundEffects } from '../utils/audioSynth';
+import {
+  PlayerModel,
+  DdaController,
+  SeededRng,
+  generateSession,
+  rollPowerUp,
+  type DdaParams,
+  type PowerUpDef,
+} from '../ai';
 import { Play, RotateCcw, Video, ShieldAlert, Sparkles, Smartphone, Maximize2, Minimize2, Settings, LogOut } from 'lucide-react';
 import babySpriteImg from '../assets/images/Human Baby Sprite Sheet.png';
 import floorBgImg from '../assets/images/rushbg.png';
@@ -59,6 +68,14 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [gameTime, setGameTime] = useState<number>(0);
   const [showCleanToast, setShowCleanToast] = useState<boolean>(false);
+  // Adaptive-AI HUD: subtle live readout (difficulty level + skill + session content).
+  const [aiReadout, setAiReadout] = useState<{
+    level: number;
+    skill: number;
+    skillLabel: string;
+    powerUp: string | null;
+  } | null>(null);
+  const [sessionInfo, setSessionInfo] = useState<{ babyName: string; themeName: string } | null>(null);
 
   // References to keep updated values in Three.js animation loop without state re-binding
   const gameStateRef = useRef<GameState>(GameState.MainMenu);
@@ -431,11 +448,131 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
 
     let sessionDuration = 0;
 
+    // ---- Adaptive AI + Generative Content (src/ai) ----
+    // Fresh seeded session every mount: new baby variant + new theme.
+    const session = generateSession();
+    const playerModel = new PlayerModel();
+    const dda = new DdaController();
+    const powerUpRng = new SeededRng(session.seed ^ 0x9e3779b9);
+    setSessionInfo({ babyName: session.baby.name, themeName: session.theme.name });
+
+    // Apply level theme to the nursery decor (accent + toy/ball colors).
+    toyMat.color.set(session.theme.accent);
+    ballMat.color.set(session.theme.ballColor);
+    borderLine.material.color.set(session.theme.accent);
+
+    // Apply baby variant: size + accessory + crawl style.
+    baby1.group.scale.setScalar(session.baby.size);
+    const accessoryMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(session.baby.outfitColor),
+      roughness: 0.5,
+    });
+    if (session.baby.accessory === 'cap') {
+      const cap = new THREE.Mesh(new THREE.ConeGeometry(0.55, 0.6, 16), accessoryMat);
+      cap.position.set(0, 2.85, 0);
+      baby1.group.add(cap);
+    } else if (session.baby.accessory === 'beanie') {
+      const beanie = new THREE.Mesh(new THREE.SphereGeometry(0.55, 16, 12), accessoryMat);
+      beanie.scale.set(1, 0.6, 1);
+      beanie.position.set(0, 2.8, 0);
+      baby1.group.add(beanie);
+    } else if (session.baby.accessory === 'headband') {
+      const band = new THREE.Mesh(new THREE.TorusGeometry(0.55, 0.09, 8, 24), accessoryMat);
+      band.position.set(0, 2.5, 0);
+      baby1.group.add(band);
+    } else if (session.baby.accessory === 'bow') {
+      const bowL = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.25, 0.1), accessoryMat);
+      bowL.position.set(-0.3, 2.75, 0);
+      bowL.rotation.z = 0.6;
+      const bowR = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.25, 0.1), accessoryMat);
+      bowR.position.set(0.3, 2.75, 0);
+      bowR.rotation.z = -0.6;
+      baby1.group.add(bowL, bowR);
+    }
+    // Crawl style tunes wander cadence + speed jitter (zippy = fast/short hops).
+    const crawlStyleParams =
+      session.baby.crawlStyle === 'zippy'
+        ? { wanderMin: 1.0, wanderRange: 1.0, speedJitter: 1.15 }
+        : session.baby.crawlStyle === 'wanderer'
+          ? { wanderMin: 2.0, wanderRange: 1.5, speedJitter: 0.9 }
+          : { wanderMin: 1.5, wanderRange: 1.5, speedJitter: 1.0 };
+
+    // Mutable AI state (refs would re-render; plain locals live in this effect).
+    let riskStartedAt: number | null = null; // sessionDuration when leak first hit 75%
+    let slowMoUntil = -1;
+    let doublePtsUntil = -1;
+    let shieldArmed = false;
+    let powerUpTimer = 18; // seconds until first power-up spawn (DDA retunes it)
+    let activePowerUp: { def: PowerUpDef; sprite: THREE.Sprite; expiresAt: number } | null = null;
+    let lastReadoutAt = -1;
+
+    const removePowerUp = () => {
+      if (!activePowerUp) return;
+      scene.remove(activePowerUp.sprite);
+      (activePowerUp.sprite.material as THREE.SpriteMaterial).map?.dispose();
+      (activePowerUp.sprite.material as THREE.SpriteMaterial).dispose();
+      activePowerUp = null;
+    };
+
+    const spawnPowerUp = () => {
+      const def = rollPowerUp(powerUpRng);
+      const canvas = document.createElement('canvas');
+      canvas.width = 128;
+      canvas.height = 128;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.beginPath();
+      ctx.arc(64, 64, 56, 0, Math.PI * 2);
+      ctx.fillStyle = def.color;
+      ctx.fill();
+      ctx.lineWidth = 6;
+      ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+      ctx.stroke();
+      ctx.font = '56px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(def.emoji, 64, 68);
+      const tex = new THREE.CanvasTexture(canvas);
+      const sprite = new THREE.Sprite(
+        new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }),
+      );
+      const halfW = settingsRef.current.boundingBoxWidth / 2 - 1;
+      const halfL = settingsRef.current.boundingBoxLength / 2 - 1;
+      sprite.position.set(
+        (Math.random() - 0.5) * halfW * 2,
+        1.2,
+        (Math.random() - 0.5) * halfL * 2,
+      );
+      sprite.scale.set(1.4, 1.4, 1);
+      scene.add(sprite);
+      activePowerUp = { def, sprite, expiresAt: sessionDuration + 8 };
+    };
+
+    const applyPowerUp = (def: PowerUpDef) => {
+      if (def.kind === 'slow-mo') {
+        slowMoUntil = sessionDuration + def.durationSec;
+      } else if (def.kind === 'double-points') {
+        doublePtsUntil = sessionDuration + def.durationSec;
+      } else if (def.kind === 'shield') {
+        shieldArmed = true;
+      } else if (def.kind === 'wide-wipe') {
+        babyData.leakMeter = 0;
+        riskStartedAt = null;
+        updateLeakBarUI(babyData);
+        const bonus = 150;
+        scoreRef.current += bonus;
+        setScore(scoreRef.current);
+      }
+      setLastAccuracy({ text: `${def.emoji} ${def.label}! ${def.blurb}`, color: def.color });
+      setTimeout(() => setLastAccuracy(null), 1600);
+      if (settingsRef.current.enableSound) soundEffects.playHit(false);
+    };
+
     // RESET GAME FUNCTION
     resetGameRef.current = (reviveOnly = false) => {
       babyData.isExploded = false;
       babyData.leakMeter = reviveOnly ? 20 : 0;
-      babyData.crawlSpeed = settingsRef.current.crawlSpeedMin;
+      babyData.crawlSpeed = settingsRef.current.crawlSpeedMin * dda.params.crawlMinMultiplier;
       babyData.mesh.position.set(0, 0, 0);
       babyData.targetPos.set(0, 0, 0);
       babyData.wanderTimer = 0;
@@ -445,6 +582,22 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
       setGameTime(0);
       setLeakMeterVal(babyData.leakMeter);
       updateLeakBarUI(babyData);
+
+      // Adaptive AI: full restart clears the player model + DDA; a revive keeps
+      // the model so the frustration guard can ease difficulty after a blow-up.
+      riskStartedAt = null;
+      slowMoUntil = -1;
+      doublePtsUntil = -1;
+      shieldArmed = false;
+      removePowerUp();
+      powerUpTimer = dda.params.powerUpIntervalSec;
+      if (!reviveOnly) {
+        playerModel.reset();
+        dda.reset();
+        powerUpTimer = 18;
+      } else {
+        playerModel.recordRevive();
+      }
 
       diapersFlying.forEach(f => scene.remove(f.mesh));
       diapersFlying.length = 0;
@@ -484,6 +637,18 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
       mouse.y = -((clientY - rect.top) / rect.height) * 2 + 1;
 
       raycaster.setFromCamera(mouse, camera);
+
+      // Power-up pickup takes priority over throwing a diaper.
+      if (activePowerUp) {
+        const puHit = raycaster.intersectObject(activePowerUp.sprite);
+        if (puHit.length > 0) {
+          const def = activePowerUp.def;
+          removePowerUp();
+          applyPowerUp(def);
+          return;
+        }
+      }
+
       const intersects = raycaster.intersectObject(floor);
 
       if (intersects.length > 0) {
@@ -524,6 +689,10 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
       const deltaTime = Math.min((currentTime - lastTime) / 1000, 0.1);
       lastTime = currentTime;
 
+      // DDA params live for the whole frame (hit/miss code runs outside the
+      // Playing branch below, so the binding is declared up here).
+      let ddaParams: DdaParams = dda.params;
+
       // Camera Shake Juiciness Update
       if (cameraShakeTime > 0) {
         cameraShakeTime -= deltaTime;
@@ -538,11 +707,25 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
         sessionDuration += deltaTime;
         setGameTime(sessionDuration);
 
-        // A. Update Baby Leak Meter (Mathematical Difficulty Curve)
-        const currentLeakRate = settingsRef.current.baseLeakSpeed * (1 + sessionDuration * settingsRef.current.difficultyRamp);
+        // Adaptive AI: advance the DDA controller every frame (gradual, capped).
+        ddaParams = dda.update(deltaTime, playerModel.snapshot(sessionDuration));
+
+        // A. Update Baby Leak Meter (base curve x DDA multiplier x Slow-Mo)
+        const slowMoFactor = sessionDuration < slowMoUntil ? 0.5 : 1;
+        const currentLeakRate =
+          settingsRef.current.baseLeakSpeed *
+          (1 + sessionDuration * settingsRef.current.difficultyRamp) *
+          ddaParams.leakMultiplier *
+          slowMoFactor;
         babyData.leakMeter += currentLeakRate * deltaTime;
         babyData.leakMeter = Math.min(babyData.leakMeter, 100);
         setLeakMeterVal(babyData.leakMeter);
+
+        // "At risk" starts when the baby starts crying (leak >= 75%) — the
+        // clock for the player's reaction time runs until the next hit.
+        if (babyData.leakMeter >= 75 && riskStartedAt === null) {
+          riskStartedAt = sessionDuration;
+        }
 
         // Update 2D Sprite Material Tint Color Lerp (Hijau -> Kuning -> Merah)
         const normalizedLeak = babyData.leakMeter / 100;
@@ -573,28 +756,41 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
           soundEffects.playWarning();
         }
 
-        // Trigger Code Brown Explosion if >= 100%
+        // Trigger Code Brown Explosion if >= 100% (Shield absorbs it once).
         if (babyData.leakMeter >= 100) {
-          babyData.isExploded = true;
-          spawnParticleExplosion(babyData.mesh.position, true);
-          triggerCameraShake(0.5, 0.45); // Strong camera shake on explosion
-          if (settingsRef.current.enableSound) {
-            soundEffects.playExplosion();
-          }
+          if (shieldArmed) {
+            shieldArmed = false;
+            babyData.leakMeter = 50;
+            riskStartedAt = null;
+            updateLeakBarUI(babyData);
+            setLastAccuracy({ text: '🛡️ SHIELD! Ledakan ditahan!', color: '#34d399' });
+            setTimeout(() => setLastAccuracy(null), 1200);
+            if (settingsRef.current.enableSound) soundEffects.playHit(false);
+          } else {
+            babyData.isExploded = true;
+            playerModel.recordExplosion(sessionDuration);
+            spawnParticleExplosion(babyData.mesh.position, true);
+            triggerCameraShake(0.5, 0.45); // Strong camera shake on explosion
+            if (settingsRef.current.enableSound) {
+              soundEffects.playExplosion();
+            }
 
-          // Trigger Game Over State
-          setTimeout(() => {
-            setGameState(GameState.GameOver);
-          }, 600);
+            // Trigger Game Over State
+            setTimeout(() => {
+              setGameState(GameState.GameOver);
+            }, 600);
+          }
         }
 
         // B. Update Random Crawling Movement (Wander Physics)
+        // Wander cadence comes from the generated baby variant's crawl style.
         babyData.wanderTimer -= deltaTime;
         if (babyData.wanderTimer <= 0 || babyData.mesh.position.distanceTo(babyData.targetPos) < 0.4) {
           const halfW = settingsRef.current.boundingBoxWidth / 2 - 0.8;
           const halfL = settingsRef.current.boundingBoxLength / 2 - 0.8;
           babyData.targetPos.set((Math.random() - 0.5) * halfW * 2, 0, (Math.random() - 0.5) * halfL * 2);
-          babyData.wanderTimer = 1.5 + Math.random() * 1.5;
+          babyData.wanderTimer =
+            crawlStyleParams.wanderMin + Math.random() * crawlStyleParams.wanderRange;
         }
 
         // Move baby towards targetPos
@@ -602,7 +798,10 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
         moveDir.y = 0;
         if (moveDir.lengthSq() > 0.01) {
           moveDir.normalize();
-          babyData.mesh.position.addScaledVector(moveDir, babyData.crawlSpeed * deltaTime);
+          babyData.mesh.position.addScaledVector(
+            moveDir,
+            babyData.crawlSpeed * crawlStyleParams.speedJitter * deltaTime,
+          );
           
           if (babyData.state !== 'feed' && babyData.state !== 'idle_sit') {
             babyData.state = 'crawl';
@@ -671,6 +870,12 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
             const isBullseye = distToBaby <= perfectRadius;
             const accuracy = isBullseye ? 1.0 : Math.max(0.5, 1 - distToBaby / normalRadius);
 
+            // Adaptive AI: reaction time = risk start (leak 75%) -> this hit.
+            const reactionMs =
+              riskStartedAt !== null ? (sessionDuration - riskStartedAt) * 1000 : null;
+            playerModel.recordHit(accuracy, reactionMs);
+            riskStartedAt = null;
+
             // Reset baby leak meter!
             babyData.leakMeter = 0;
             babyData.state = 'feed';
@@ -679,15 +884,22 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
                 babyData.state = 'idle';
               }
             }, 800);
-            babyData.crawlSpeed = Math.min(babyData.crawlSpeed + settingsRef.current.speedIncreasePerHit, settingsRef.current.crawlSpeedMax);
+            // Per-hit speed-up, capped by the DDA-adjusted max crawl speed.
+            babyData.crawlSpeed = Math.min(
+              babyData.crawlSpeed + settingsRef.current.speedIncreasePerHit,
+              settingsRef.current.crawlSpeedMax * ddaParams.crawlMaxMultiplier,
+            );
             updateLeakBarUI(babyData);
 
-            // Calculate Score & Combo
+            // Calculate Score & Combo (Double Points power-up doubles the gain)
             const newCombo = comboRef.current + 1;
             comboRef.current = newCombo;
             setCombo(newCombo);
 
-            const pointsAdded = Math.round(100 * (1 + accuracy * 2) * (1 + (newCombo - 1) * 0.2));
+            const pointsMult = sessionDuration < doublePtsUntil ? 2 : 1;
+            const pointsAdded = Math.round(
+              100 * (1 + accuracy * 2) * (1 + (newCombo - 1) * 0.2) * pointsMult,
+            );
             const newScore = scoreRef.current + pointsAdded;
             scoreRef.current = newScore;
             setScore(newScore);
@@ -713,7 +925,8 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
               soundEffects.playHit(isBullseye);
             }
           } else {
-            // Total Miss
+            // Total Miss — feeds the adaptive AI's accuracy model.
+            playerModel.recordMiss();
             comboRef.current = 0;
             setCombo(0);
             setLastAccuracy({ text: 'MISS!', color: '#ef4444' });
@@ -761,6 +974,36 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
           scene.remove(p.sprite);
           p.sprite.material.dispose();
           poopParticles.splice(i, 1);
+        }
+      }
+
+      // F. Power-up spawn (DDA cadence) + expiry + AI HUD readout (throttled).
+      if (gameStateRef.current === GameState.Playing && !babyData.isExploded) {
+        powerUpTimer -= deltaTime;
+        if (powerUpTimer <= 0) {
+          if (!activePowerUp) spawnPowerUp();
+          powerUpTimer = ddaParams.powerUpIntervalSec;
+        }
+        if (activePowerUp && sessionDuration > activePowerUp.expiresAt) {
+          removePowerUp();
+        }
+        if (sessionDuration - lastReadoutAt > 0.5) {
+          lastReadoutAt = sessionDuration;
+          const snap = playerModel.snapshot(sessionDuration);
+          setAiReadout({
+            level: ddaParams.difficultyLevel,
+            skill: snap.skill,
+            skillLabel: ddaParams.skillLabel,
+            powerUp: activePowerUp
+              ? `${activePowerUp.def.emoji} ${activePowerUp.def.label}`
+              : shieldArmed
+                ? '🛡️ Shield aktif'
+                : sessionDuration < slowMoUntil
+                  ? '🐢 Slow-Mo'
+                  : sessionDuration < doublePtsUntil
+                    ? '⭐ 2x Poin'
+                    : null,
+          });
         }
       }
 
@@ -879,6 +1122,13 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
                     COMBO x{combo}!
                   </div>
                 )}
+                {/* Adaptive AI readout — subtle, one small line. */}
+                {aiReadout && (
+                  <div className="text-[9px] font-mono text-slate-400 mt-0.5">
+                    AI Lv {aiReadout.level} · {aiReadout.skillLabel} {Math.round(aiReadout.skill * 100)}%
+                    {aiReadout.powerUp ? ` · ${aiReadout.powerUp}` : ''}
+                  </div>
+                )}
               </div>
 
               {/* Leak Warning Header */}
@@ -941,6 +1191,22 @@ export const GameCanvas3D: React.FC<GameCanvas3DProps> = ({ settings, onStateCha
                 <span>Control Mode:</span>
                 <span className="font-bold text-cyan-400">One-Tap Physics</span>
               </div>
+              {sessionInfo && (
+                <>
+                  <div className="flex justify-between">
+                    <span>Bayi hari ini:</span>
+                    <span className="font-bold text-emerald-400">{sessionInfo.babyName}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Tema:</span>
+                    <span className="font-bold text-violet-400">{sessionInfo.themeName}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>AI:</span>
+                    <span className="font-bold text-amber-400">Adaptif + Generatif</span>
+                  </div>
+                </>
+              )}
             </div>
 
             <button

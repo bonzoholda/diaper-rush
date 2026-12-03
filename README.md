@@ -27,3 +27,51 @@ Hyper-casual 3D Web Game built with React, Three.js, Tailwind CSS, and Web Audio
 ## 🎮 How to Play
 - **Touch / Mouse**: Tap or click anywhere on the nursery floor to throw clean diapers towards leaking/crying babies.
 - **Goal**: Change diapers before the overhead Leak Meter reaches 100% to avoid a Code Brown explosion!
+
+## 🤖 AI Systems
+
+Both systems live in `src/ai/` (TypeScript, dependency-free) and are wired into
+`src/components/GameCanvas3D.tsx`. They implement exactly what the AIClub
+"Innovation in AIction" submission PDF promises — nothing more.
+
+### 1. Adaptive AI — Dynamic Difficulty Adjustment
+
+| PDF claim | Implementation |
+|---|---|
+| "mengatur kecepatan merangkak ... dari pola main pemain" | `DdaController` scales `crawlSpeedMin`/`crawlSpeedMax` (×0.80–1.35) from the skill rating; the per-hit speed-up cap is DDA-adjusted |
+| "laju isi popok" | Leak rate = `baseLeakSpeed * (1 + t * difficultyRamp) * dda.leakMultiplier` (×0.70–1.40), layered on the existing ramp |
+| "frekuensi spawn" | Power-up spawn interval, 10–28s: skilled players wait longer, struggling players get help sooner (the game has a single baby by design, so there is no baby-spawn interval to tune) |
+| "akurasi tap, streak, waktu reaksi" | `PlayerModel` tracks tap accuracy (hit radius vs bullseye), current/best streak, and reaction time (leak ≥ 75% "at risk" → successful tap), all EMA-smoothed |
+| "selalu menantang tanpa membuat frustrasi" | Frustration guard: explosions inside a 30s window rubber-band difficulty back down; every parameter has hard caps; changes slew gradually (max 0.08/s), never sudden jumps |
+
+Live readout: a small `AI Lv X · <label> NN%` line under the score, plus the active
+power-up. The player model resets on "Play Again" but is kept on revive, so the
+frustration guard can help right after a blow-up.
+
+### 2. Generative Content — seeded procedural generation (client-side)
+
+Honest framing: this is the game's "generative AI" — **seeded procedural
+content generation running fully client-side. No LLM, no server model, no API
+key, zero cost.** A fresh random seed every session produces a new baby
+variant, level theme, and power-up rolls; the same seed reproduces the same
+session (reproducible for testing).
+
+| PDF claim | Implementation |
+|---|---|
+| "varian bayi" | `generateBabyVariant`: name, skin tone, outfit color, accessory (bow/cap/headband/beanie), size, crawl style (steady/zippy/wanderer) — applied as sprite scale, a 3D accessory mesh, and wander cadence |
+| "tema level" | `generateTheme`: 6 named palettes/moods (Sunset Nursery, Ocean Calm, …) applied to the nursery decor colors |
+| "power-up" | Rarity-weighted rolls — Slow-Mo 🐢 (common), Double Points ⭐ (common), Shield 🛡️ (rare), Wide Wipe 🧼 (epic) — spawned as tappable orbs with real effects (leak ×0.5, score ×2, absorb one explosion, instant clean +150) |
+
+### How to test
+
+```bash
+npm install
+npm run test:ai   # DDA math + generator: 32 checks, no framework needed
+npm run build     # must pass cleanly (Netlify builds with this)
+npm run dev       # play: watch the AI Lv line rise as you hit streaks,
+                  # and ease back down after explosions
+```
+
+Branch: `feat/adaptive-ai` — **do NOT merge to `main` while the live site is
+in front of judges**; merging deploys to diaperrushgame.netlify.app via
+`netlify.toml` auto-build.

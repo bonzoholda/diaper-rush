@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:ai": "esbuild scripts/test-ai.ts --bundle --platform=node --format=esm --outfile=/tmp/test-ai.mjs --log-level=warning && node /tmp/test-ai.mjs"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.0.0",
